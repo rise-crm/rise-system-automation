@@ -52,6 +52,8 @@ jobs:
           EVOLUTION_URL: ${{ secrets.EVOLUTION_URL }}
           EVOLUTION_KEY: ${{ secrets.EVOLUTION_KEY }}
           ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+          MONGO_USER: ${{ secrets.MONGO_USER }}
+          MONGO_PASSWORD: ${{ secrets.MONGO_PASSWORD }}
         run: |
           set -euo pipefail
           KC="kubectl --kubeconfig=k3s_config.yaml -n whatsapp-system"
@@ -71,12 +73,40 @@ jobs:
             unset PASS
           fi
 
+          if [ -n "${MONGO_USER:-}" ]; then
+            echo "Using MONGO_USER from GitHub secrets."
+            $KC patch secret backend-secrets --type merge -p "{\"stringData\":{\"MONGO_USER\":\"${MONGO_USER}\"}}"
+          elif ! $KC get secret backend-secrets -o jsonpath='{.data.MONGO_USER}' | grep -q .; then
+            echo "backend-secrets has no MONGO_USER. Falling back to root."
+            $KC patch secret backend-secrets --type merge -p "{\"stringData\":{\"MONGO_USER\":\"root\"}}"
+          fi
+
+          if [ -n "${MONGO_PASSWORD:-}" ]; then
+            echo "Using MONGO_PASSWORD from GitHub secrets."
+            $KC patch secret backend-secrets --type merge -p "{\"stringData\":{\"MONGO_PASSWORD\":\"${MONGO_PASSWORD}\"}}"
+          elif ! $KC get secret backend-secrets -o jsonpath='{.data.MONGO_PASSWORD}' | grep -q .; then
+            echo "backend-secrets has no MONGO_PASSWORD. Generating a random fallback."
+            PASS="$(openssl rand -hex 32)"
+            $KC patch secret backend-secrets --type merge -p "{\"stringData\":{\"MONGO_PASSWORD\":\"${PASS}\"}}"
+            unset PASS
+          fi
+
           $KC apply -f k8s/redis.yaml
           if ! $KC rollout status deployment/redis --timeout=240s; then
             echo "Redis did not become ready."
             $KC get pods -l app=redis -o wide || true
             $KC describe pods -l app=redis || true
             $KC logs -l app=redis --all-containers --tail=200 --prefix || true
+            $KC get events --sort-by=.lastTimestamp | tail -n 40 || true
+            exit 1
+          fi
+
+          $KC apply -f k8s/mongo.yaml
+          if ! $KC rollout status deployment/mongo --timeout=300s; then
+            echo "Mongo did not become ready."
+            $KC get pods -l app=mongo -o wide || true
+            $KC describe pods -l app=mongo || true
+            $KC logs -l app=mongo --all-containers --tail=200 --prefix || true
             $KC get events --sort-by=.lastTimestamp | tail -n 40 || true
             exit 1
           fi

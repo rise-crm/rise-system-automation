@@ -14,6 +14,7 @@ import org.springframework.web.reactive.function.client.WebClient;
 
 import com.dariodussin.whatsappautomationbackend.model.JobMetadata;
 import reactor.core.publisher.Mono;
+import tools.jackson.databind.JsonNode;
 
 import java.util.HashMap;
 import java.util.List;
@@ -30,7 +31,7 @@ public class EvolutionApiService {
     }
 
     // 1. SEND TEXT
-    public void sendTextMessage(String instance, String number, JobMetadata meta) {
+    public String sendTextMessage(String instance, String number, JobMetadata meta) {
         long startTime = System.currentTimeMillis();
         String messagePreview = meta.message() != null && meta.message().length() > 30
                 ? meta.message().substring(0, 30) + "..."
@@ -41,7 +42,7 @@ public class EvolutionApiService {
                 instance, number, meta.mentionAll(), messagePreview);
 
         try {
-            evolutionClient.post()
+            JsonNode response = evolutionClient.post()
                     .uri("/message/sendText/{instance}", instance)
                     .bodyValue(Map.of(
                             "number", number,
@@ -52,19 +53,22 @@ public class EvolutionApiService {
                     ))
                     .retrieve()
                     // Capture 4xx/5xx errors specifically
-                    .onStatus(status -> status.isError(), response ->
-                            response.bodyToMono(String.class).flatMap(body -> {
+                    .onStatus(status -> status.isError(), responseStatus ->
+                            responseStatus.bodyToMono(String.class).flatMap(body -> {
                                 return Mono.error(new RuntimeException("API Error: " + body));
                             })
                     )
-                    .bodyToMono(Void.class)
+                    .bodyToMono(JsonNode.class)
                     .block();
 
+            String messageId = extractMessageId(response);
             // 2. Log Success with Latency
             long duration = System.currentTimeMillis() - startTime;
-            System.out.printf("[SUCCESS] [Evolution] Text sent to %s in %dms%n", number, duration);
+            System.out.printf("[SUCCESS] [Evolution] Text sent to %s in %dms | msgId=%s%n",
+                    number, duration, messageId);
+            return messageId;
 
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             // 3. Log Critical Failure
             System.err.printf("[CRITICAL] [Evolution] Failed to dispatch message to %s! Reason: %s%n",
                     number, e.getMessage());
@@ -75,7 +79,7 @@ public class EvolutionApiService {
     }
 
     // 2. SEND MEDIA (Images, Audio, Video, Documents)
-    public void sendMediaMessage(String instance, String number, JobType jobType, JobMetadata meta) {
+    public String sendMediaMessage(String instance, String number, JobType jobType, JobMetadata meta) {
         MediaType type = MediaType.fromJobType(jobType);
 
         // The error says it wants "mediatype" (lowercase)
@@ -92,22 +96,24 @@ public class EvolutionApiService {
         System.out.println("[INFO] [EvolutionAPI] Sending Media | Type: " + type.getEvolutionValue());
 
         try {
-            evolutionClient.post()
+            JsonNode response = evolutionClient.post()
                     .uri("/message/sendMedia/{instance}", instance)
                     .bodyValue(payload)
                     .retrieve()
-                    .onStatus(status -> status.isError(), response ->
-                            response.bodyToMono(String.class).flatMap(body -> {
+                    .onStatus(status -> status.isError(), responseStatus ->
+                            responseStatus.bodyToMono(String.class).flatMap(body -> {
                                 // This will now catch and throw the error correctly
                                 return Mono.error(new RuntimeException("Evolution API Error: " + body));
                             })
                     )
-                    .bodyToMono(Void.class)
+                    .bodyToMono(JsonNode.class)
                     .block();
 
-            System.out.println("[SUCCESS] Media sent to " + number);
+            String messageId = extractMessageId(response);
+            System.out.printf("[SUCCESS] Media sent to %s | msgId=%s%n", number, messageId);
+            return messageId;
 
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             System.err.println("[CRITICAL] Media Send Failed: " + e.getMessage());
             throw e;
         }
@@ -141,7 +147,7 @@ public class EvolutionApiService {
     }
 
     // 5. SEND AUDIO MESSAGE (separate endpoint)
-    public void sendAudioMessage(String instance, String number, JobMetadata meta) {
+    public String sendAudioMessage(String instance, String number, JobMetadata meta) {
         // Prepare payload for WhatsApp audio message
         Map<String, Object> payload = Map.of(
                 "number", number,
@@ -154,24 +160,53 @@ public class EvolutionApiService {
         System.out.println("[INFO] [EvolutionAPI] Sending Audio | Instance: " + instance);
 
         try {
-            evolutionClient.post()
+            JsonNode response = evolutionClient.post()
                     .uri("/message/sendWhatsAppAudio/{instance}", instance)
                     .bodyValue(payload)
                     .retrieve()
-                    .onStatus(status -> status.isError(), response ->
-                            response.bodyToMono(String.class).flatMap(body -> {
+                    .onStatus(status -> status.isError(), responseStatus ->
+                            responseStatus.bodyToMono(String.class).flatMap(body -> {
                                 return Mono.error(new RuntimeException("Evolution API Error: " + body));
                             })
                     )
-                    .bodyToMono(Void.class)
+                    .bodyToMono(JsonNode.class)
                     .block();
 
-            System.out.println("[SUCCESS] Audio sent to " + number);
+            String messageId = extractMessageId(response);
+            System.out.printf("[SUCCESS] Audio sent to %s | msgId=%s%n", number, messageId);
+            return messageId;
 
-        } catch (Exception e) {
+        } catch (RuntimeException e) {
             System.err.println("[CRITICAL] Audio Send Failed: " + e.getMessage());
             throw e;
         }
+    }
+
+    static String extractMessageId(JsonNode response) {
+        if (response == null || response.isNull()) {
+            return null;
+        }
+        String fromKey = textOrNull(response.path("key").path("id"));
+        if (fromKey != null) {
+            return fromKey;
+        }
+        String fromMessageId = textOrNull(response.path("messageId"));
+        if (fromMessageId != null) {
+            return fromMessageId;
+        }
+        String fromId = textOrNull(response.path("id"));
+        if (fromId != null) {
+            return fromId;
+        }
+        return textOrNull(response.path("data").path("key").path("id"));
+    }
+
+    private static String textOrNull(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) {
+            return null;
+        }
+        String value = node.asString();
+        return value == null || value.isBlank() ? null : value;
     }
 
     public GroupInfo findGroupInfo(String instance, String groupJid) {

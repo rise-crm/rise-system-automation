@@ -12,15 +12,18 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.beans.factory.ObjectProvider;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
@@ -52,13 +55,25 @@ class WebhookServiceTest {
     @Mock
     private RemovalLock removalLock;
 
+    @Mock
+    private LogService logService;
+
+    @Mock
+    private ObjectProvider<LogService> logServiceProvider;
+
     private JsonMapper jsonMapper;
     private WebhookService webhookService;
 
     @BeforeEach
     void setUp() {
         jsonMapper = JsonMapper.builder().build();
-        webhookService = new WebhookService(jsonMapper, evolutionApiService, riseApiService, spamTracker, removalLock);
+        lenient().doAnswer(invocation -> {
+            Consumer<LogService> consumer = invocation.getArgument(0);
+            consumer.accept(logService);
+            return null;
+        }).when(logServiceProvider).ifAvailable(any());
+        webhookService = new WebhookService(
+                jsonMapper, evolutionApiService, riseApiService, spamTracker, removalLock, logServiceProvider);
         lenient().when(removalLock.tryAcquire(anyString(), anyString())).thenReturn(true);
         when(riseApiService.getGuardianGroupCampaign(GROUP)).thenReturn(
                 new WorkerGroupCampaignResponse(GROUP, true, true, 1, List.of()));
@@ -174,6 +189,7 @@ class WebhookServiceTest {
         InOrder order = inOrder(evolutionApiService);
         order.verify(evolutionApiService).deleteMessageForEveryone(eq(ADMIN_INSTANCE), any(), eq(MEMBER_PN));
         order.verify(evolutionApiService).removeGroupParticipant(ADMIN_INSTANCE, GROUP, MEMBER_PN);
+        verify(logService).logModeration(any(ModerationLogRequest.class));
     }
 
     @Test

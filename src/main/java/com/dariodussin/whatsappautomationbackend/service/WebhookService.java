@@ -9,6 +9,7 @@ import com.dariodussin.whatsappautomationbackend.dto.MessageUpdateData;
 import com.dariodussin.whatsappautomationbackend.dto.MessageUpsertData;
 import com.dariodussin.whatsappautomationbackend.model.WorkerGroupCampaignResponse;
 import com.dariodussin.whatsappautomationbackend.model.WorkerInstanceByGroup;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -40,17 +41,20 @@ public class WebhookService {
     private final RiseApiService riseApiService;
     private final SpamTracker spamTracker;
     private final RemovalLock removalLock;
+    private final ObjectProvider<LogService> logService;
 
     public WebhookService(JsonMapper jsonMapper,
                           EvolutionApiService evolutionApiService,
                           RiseApiService riseApiService,
                           SpamTracker spamTracker,
-                          RemovalLock removalLock) {
+                          RemovalLock removalLock,
+                          ObjectProvider<LogService> logService) {
         this.jsonMapper = jsonMapper;
         this.evolutionApiService = evolutionApiService;
         this.riseApiService = riseApiService;
         this.spamTracker = spamTracker;
         this.removalLock = removalLock;
+        this.logService = logService;
     }
 
     public void checkMessage(EvolutionWebhookPayload payload) {
@@ -187,30 +191,85 @@ public class WebhookService {
         String adminInstanceName = adminInstance.instanceName();
         String campaignId = adminInstance.campaignId();
 
+        boolean messageDeleted = false;
+        boolean participantRemoved = false;
+        boolean removalSkipped = false;
+        String deleteJid = firstOwnedJid(match.cluster(), key.participant(), key.participantAlt(), key.senderPn());
+        if (!isUsableContactJid(deleteJid) || belongsToAdmin(participants, deleteJid)) {
+            deleteJid = participantJid;
+        }
+
         try {
             System.out.printf("[WEBHOOK] Moderating | %s | campaign: %s | admin_instance: %s | participant: %s | reason: %s%n",
                     ctx, campaignId, adminInstanceName, participantJid, triggerReason);
 
-            String deleteJid = firstOwnedJid(match.cluster(), key.participant(), key.participantAlt(), key.senderPn());
-            if (!isUsableContactJid(deleteJid) || belongsToAdmin(participants, deleteJid)) {
-                deleteJid = participantJid;
-            }
             evolutionApiService.deleteMessageForEveryone(adminInstanceName, key, deleteJid);
+            messageDeleted = true;
             if (removalLock.tryAcquire(groupJid, participantJid)) {
                 try {
                     evolutionApiService.removeGroupParticipant(adminInstanceName, groupJid, participantJid);
+                    participantRemoved = true;
                 } catch (RuntimeException e) {
                     removalLock.release(groupJid, participantJid);
                     throw e;
                 }
             } else {
+                removalSkipped = true;
                 System.out.printf("[WEBHOOK] Removal already requested | %s | participant: %s%n", ctx, participantJid);
             }
             System.out.printf("[WEBHOOK] Moderation done | %s | reason: %s%n", ctx, triggerReason);
+            logModerationAction(
+                    campaignId, groupJid, participantJid, deleteJid, key, payload.instance(), adminInstanceName,
+                    data.messageType(), triggerReason, messageDeleted, participantRemoved, removalSkipped,
+                    hasLink, isTemplate, isSpam, groupClosed, null, messageText);
         } catch (Exception e) {
             System.err.printf("[WEBHOOK] Failed guard action | %s | reason=%s | campaign=%s | error=%s: %s%n",
                     ctx, triggerReason, campaignId, e.getClass().getSimpleName(), e.getMessage());
+            logModerationAction(
+                    campaignId, groupJid, participantJid, deleteJid, key, payload.instance(), adminInstanceName,
+                    data.messageType(), triggerReason, messageDeleted, participantRemoved, removalSkipped,
+                    hasLink, isTemplate, isSpam, groupClosed, e.getMessage(), messageText);
         }
+    }
+
+    private void logModerationAction(String campaignId,
+                                     String groupJid,
+                                     String participantJid,
+                                     String deleteJid,
+                                     MessageKey key,
+                                     String guardianInstance,
+                                     String adminInstance,
+                                     String messageType,
+                                     String reason,
+                                     boolean messageDeleted,
+                                     boolean participantRemoved,
+                                     boolean removalSkipped,
+                                     boolean hasLink,
+                                     boolean template,
+                                     boolean spam,
+                                     boolean groupClosed,
+                                     String error,
+                                     String messagePreview) {
+        logService.ifAvailable(logs -> logs.logModeration(new ModerationLogRequest(
+                campaignId,
+                groupJid,
+                participantJid,
+                deleteJid,
+                key != null ? key.id() : null,
+                reason,
+                guardianInstance,
+                adminInstance,
+                messageType,
+                messageDeleted,
+                participantRemoved,
+                removalSkipped,
+                hasLink,
+                template,
+                spam,
+                groupClosed,
+                error,
+                messagePreview
+        )));
     }
 
     private static String describeCluster(List<GroupParticipant> cluster) {
