@@ -1,0 +1,205 @@
+package com.dariodussin.whatsappautomationbackend.service;
+
+import com.dariodussin.whatsappautomationbackend.model.GroupSendLog;
+import com.dariodussin.whatsappautomationbackend.model.GroupSendStatus;
+import com.dariodussin.whatsappautomationbackend.model.JobMetadata;
+import com.dariodussin.whatsappautomationbackend.model.MessageJobLog;
+import com.dariodussin.whatsappautomationbackend.model.MessageJobLogStatus;
+import com.dariodussin.whatsappautomationbackend.model.ScheduleJob;
+import com.dariodussin.whatsappautomationbackend.repository.MessageJobLogRepository;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.stereotype.Service;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Set;
+
+@Service
+@ConditionalOnBean(MessageJobLogRepository.class)
+public class LogService {
+
+    private static final Set<MessageJobLogStatus> ACTIVE_OR_TERMINAL = EnumSet.of(
+            MessageJobLogStatus.CLAIMED,
+            MessageJobLogStatus.COMPLETED,
+            MessageJobLogStatus.ERROR);
+
+    private final MessageJobLogRepository repository;
+    private final Clock clock;
+
+    public LogService(MessageJobLogRepository repository, Clock clock) {
+        this.repository = repository;
+        this.clock = clock;
+    }
+
+    public void logJobsPolled(List<ScheduleJob> jobs) {
+        if (jobs == null || jobs.isEmpty()) {
+            return;
+        }
+        for (ScheduleJob job : jobs) {
+            safeRun("polled", job != null ? job.id() : null, () -> upsertPolled(job));
+        }
+    }
+
+    public void logJobClaimed(ScheduleJob job, String instanceName) {
+        if (job == null || job.id() == null || job.id().isBlank()) {
+            return;
+        }
+        safeRun("claimed", job.id(), () -> {
+            MessageJobLog log = findOrCreate(job);
+            applyJobSnapshot(log, job);
+            Instant claimedAt = clock.instant();
+            log.setClaimedAt(claimedAt);
+            log.setInstanceName(instanceName);
+            if (log.getScheduledAt() != null) {
+                log.setScheduleLagMs(claimedAt.toEpochMilli() - log.getScheduledAt().toEpochMilli());
+            }
+            log.setStatus(MessageJobLogStatus.CLAIMED);
+            repository.save(log);
+        });
+    }
+
+    public void logGroupSent(String jobId, String groupId, String evolutionMessageId) {
+        upsertGroup(jobId, groupId, GroupSendStatus.SENT, null, evolutionMessageId);
+    }
+
+    public void logGroupFailed(String jobId, String groupId, String error) {
+        upsertGroup(jobId, groupId, GroupSendStatus.FAILED, error, null);
+    }
+
+    public void logJobCompleted(String jobId) {
+        if (jobId == null || jobId.isBlank()) {
+            return;
+        }
+        safeRun("completed", jobId, () -> {
+            MessageJobLog log = findOrCreateByJobId(jobId);
+            log.setCompletedAt(clock.instant());
+            log.setStatus(MessageJobLogStatus.COMPLETED);
+            repository.save(log);
+        });
+    }
+
+    public void logJobFailed(String jobId, String error) {
+        if (jobId == null || jobId.isBlank()) {
+            return;
+        }
+        safeRun("failed", jobId, () -> {
+            MessageJobLog log = findOrCreateByJobId(jobId);
+            log.setFailedAt(clock.instant());
+            log.setErrorMessage(error);
+            log.setStatus(MessageJobLogStatus.ERROR);
+            repository.save(log);
+        });
+    }
+
+    private void upsertPolled(ScheduleJob job) {
+        if (job == null || job.id() == null || job.id().isBlank()) {
+            return;
+        }
+        MessageJobLog log = findOrCreate(job);
+        applyJobSnapshot(log, job);
+        log.setPolledAt(clock.instant());
+        if (log.getStatus() == null || !ACTIVE_OR_TERMINAL.contains(log.getStatus())) {
+            log.setStatus(MessageJobLogStatus.POLLED);
+        }
+        repository.save(log);
+    }
+
+    private void upsertGroup(String jobId, String groupId, GroupSendStatus status, String error, String evolutionMessageId) {
+        if (jobId == null || jobId.isBlank() || groupId == null || groupId.isBlank()) {
+            return;
+        }
+        safeRun("group-" + status, jobId, () -> {
+            MessageJobLog log = findOrCreateByJobId(jobId);
+            if (log.getGroups() == null) {
+                log.setGroups(new ArrayList<>());
+            }
+            GroupSendLog entry = findGroup(log, groupId);
+            if (entry == null) {
+                entry = new GroupSendLog();
+                entry.setGroupId(groupId);
+                log.getGroups().add(entry);
+            }
+            entry.setStatus(status);
+            entry.setAt(clock.instant());
+            entry.setError(error);
+            if (evolutionMessageId != null && !evolutionMessageId.isBlank()) {
+                entry.setEvolutionMessageId(evolutionMessageId);
+                if (log.getEvolutionMessageIds() == null) {
+                    log.setEvolutionMessageIds(new ArrayList<>());
+                }
+                if (!log.getEvolutionMessageIds().contains(evolutionMessageId)) {
+                    log.getEvolutionMessageIds().add(evolutionMessageId);
+                }
+            }
+            repository.save(log);
+        });
+    }
+
+    private GroupSendLog findGroup(MessageJobLog log, String groupId) {
+        for (GroupSendLog group : log.getGroups()) {
+            if (groupId.equals(group.getGroupId())) {
+                return group;
+            }
+        }
+        return null;
+    }
+
+    private MessageJobLog findOrCreate(ScheduleJob job) {
+        return repository.findByJobId(job.id()).orElseGet(() -> {
+            MessageJobLog created = new MessageJobLog();
+            created.setJobId(job.id());
+            return created;
+        });
+    }
+
+    private MessageJobLog findOrCreateByJobId(String jobId) {
+        return repository.findByJobId(jobId).orElseGet(() -> {
+            MessageJobLog created = new MessageJobLog();
+            created.setJobId(jobId);
+            return created;
+        });
+    }
+
+    private void applyJobSnapshot(MessageJobLog log, ScheduleJob job) {
+        log.setCampaignId(job.campaignId());
+        log.setType(job.type());
+        log.setRetryCount(job.retryCount());
+        if (job.createdAt() != null) {
+            log.setCreatedAt(toInstant(job.createdAt()));
+        }
+        if (job.scheduledAt() != null) {
+            log.setScheduledAt(toInstant(job.scheduledAt()));
+        }
+        if (job.updatedAt() != null) {
+            log.setRiseUpdatedAt(toInstant(job.updatedAt()));
+        }
+        if (job.processedAt() != null) {
+            log.setRiseProcessedAt(toInstant(job.processedAt()));
+        }
+        JobMetadata meta = job.metadata();
+        if (meta != null) {
+            log.setMessage(meta.message());
+            log.setFileUrl(meta.fileUrl());
+            log.setMentionAll(meta.mentionAll());
+            log.setScheduleDate(meta.scheduleDate());
+            log.setScheduleTime(meta.scheduleTime());
+        }
+    }
+
+    private static Instant toInstant(OffsetDateTime value) {
+        return value.toInstant();
+    }
+
+    private void safeRun(String action, String jobId, Runnable work) {
+        try {
+            work.run();
+        } catch (RuntimeException e) {
+            System.err.printf("[LOGS] Failed to persist %s | job=%s | error=%s: %s%n",
+                    action, jobId, e.getClass().getSimpleName(), e.getMessage());
+        }
+    }
+}

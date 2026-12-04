@@ -1,0 +1,137 @@
+package com.dariodussin.whatsappautomationbackend.service;
+
+import com.dariodussin.whatsappautomationbackend.model.GroupSendStatus;
+import com.dariodussin.whatsappautomationbackend.model.JobMetadata;
+import com.dariodussin.whatsappautomationbackend.model.JobType;
+import com.dariodussin.whatsappautomationbackend.model.MessageJobLog;
+import com.dariodussin.whatsappautomationbackend.model.MessageJobLogStatus;
+import com.dariodussin.whatsappautomationbackend.model.ScheduleJob;
+import com.dariodussin.whatsappautomationbackend.repository.MessageJobLogRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class LogServiceTest {
+
+    private static final Instant NOW = Instant.parse("2026-04-04T15:00:00Z");
+
+    @Mock
+    private MessageJobLogRepository repository;
+
+    private LogService logService;
+
+    @BeforeEach
+    void setUp() {
+        logService = new LogService(repository, Clock.fixed(NOW, ZoneOffset.UTC));
+    }
+
+    @Test
+    void emptyPollDoesNotTouchRepository() {
+        logService.logJobsPolled(List.of());
+        verify(repository, never()).save(any());
+    }
+
+    @Test
+    void polledCreatesDocWithRiseTimestamps() {
+        when(repository.findByJobId("job-1")).thenReturn(Optional.empty());
+        when(repository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        logService.logJobsPolled(List.of(sampleJob("job-1")));
+
+        ArgumentCaptor<MessageJobLog> captor = ArgumentCaptor.forClass(MessageJobLog.class);
+        verify(repository).save(captor.capture());
+        MessageJobLog saved = captor.getValue();
+        assertEquals("job-1", saved.getJobId());
+        assertEquals(MessageJobLogStatus.POLLED, saved.getStatus());
+        assertEquals(NOW, saved.getPolledAt());
+        assertEquals(Instant.parse("2026-04-04T12:00:00Z"), saved.getCreatedAt());
+        assertEquals(Instant.parse("2026-04-04T14:00:00Z"), saved.getScheduledAt());
+    }
+
+    @Test
+    void polledDoesNotDowngradeClaimedStatus() {
+        MessageJobLog existing = new MessageJobLog();
+        existing.setJobId("job-1");
+        existing.setStatus(MessageJobLogStatus.CLAIMED);
+        when(repository.findByJobId("job-1")).thenReturn(Optional.of(existing));
+        when(repository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        logService.logJobsPolled(List.of(sampleJob("job-1")));
+
+        ArgumentCaptor<MessageJobLog> captor = ArgumentCaptor.forClass(MessageJobLog.class);
+        verify(repository).save(captor.capture());
+        assertEquals(MessageJobLogStatus.CLAIMED, captor.getValue().getStatus());
+    }
+
+    @Test
+    void claimedSetsScheduleLag() {
+        when(repository.findByJobId("job-1")).thenReturn(Optional.empty());
+        when(repository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        logService.logJobClaimed(sampleJob("job-1"), "inst-1");
+
+        ArgumentCaptor<MessageJobLog> captor = ArgumentCaptor.forClass(MessageJobLog.class);
+        verify(repository).save(captor.capture());
+        MessageJobLog saved = captor.getValue();
+        assertEquals(MessageJobLogStatus.CLAIMED, saved.getStatus());
+        assertEquals("inst-1", saved.getInstanceName());
+        assertEquals(3_600_000L, saved.getScheduleLagMs());
+    }
+
+    @Test
+    void groupSentStoresEvolutionMessageId() {
+        MessageJobLog existing = new MessageJobLog();
+        existing.setJobId("job-1");
+        when(repository.findByJobId("job-1")).thenReturn(Optional.of(existing));
+        when(repository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        logService.logGroupSent("job-1", "g1", "MSG-123");
+
+        ArgumentCaptor<MessageJobLog> captor = ArgumentCaptor.forClass(MessageJobLog.class);
+        verify(repository).save(captor.capture());
+        MessageJobLog saved = captor.getValue();
+        assertEquals(GroupSendStatus.SENT, saved.getGroups().get(0).getStatus());
+        assertEquals("MSG-123", saved.getGroups().get(0).getEvolutionMessageId());
+        assertTrue(saved.getEvolutionMessageIds().contains("MSG-123"));
+    }
+
+    @Test
+    void repositoryFailureIsSwallowed() {
+        when(repository.findByJobId("job-1")).thenThrow(new RuntimeException("mongo down"));
+        logService.logJobCompleted("job-1");
+        verify(repository, never()).save(any());
+    }
+
+    private static ScheduleJob sampleJob(String id) {
+        return new ScheduleJob(
+                id,
+                "camp-1",
+                OffsetDateTime.parse("2026-04-04T14:00:00Z"),
+                JobType.SEND_MESSAGE,
+                new JobMetadata(null, null, "2026-04-04", "14:00", "oi", null, false),
+                "pending",
+                null,
+                0,
+                OffsetDateTime.parse("2026-04-04T12:00:00Z"),
+                OffsetDateTime.parse("2026-04-04T13:00:00Z"),
+                null);
+    }
+}
