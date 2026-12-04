@@ -5,8 +5,10 @@ import com.dariodussin.whatsappautomationbackend.model.GroupSendStatus;
 import com.dariodussin.whatsappautomationbackend.model.JobMetadata;
 import com.dariodussin.whatsappautomationbackend.model.MessageJobLog;
 import com.dariodussin.whatsappautomationbackend.model.MessageJobLogStatus;
+import com.dariodussin.whatsappautomationbackend.model.ModerationLog;
 import com.dariodussin.whatsappautomationbackend.model.ScheduleJob;
 import com.dariodussin.whatsappautomationbackend.repository.MessageJobLogRepository;
+import com.dariodussin.whatsappautomationbackend.repository.ModerationLogRepository;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
 import org.springframework.stereotype.Service;
 
@@ -22,16 +24,22 @@ import java.util.Set;
 @ConditionalOnBean(MessageJobLogRepository.class)
 public class LogService {
 
+    private static final int MESSAGE_PREVIEW_LIMIT = 200;
+
     private static final Set<MessageJobLogStatus> ACTIVE_OR_TERMINAL = EnumSet.of(
             MessageJobLogStatus.CLAIMED,
             MessageJobLogStatus.COMPLETED,
             MessageJobLogStatus.ERROR);
 
     private final MessageJobLogRepository repository;
+    private final ModerationLogRepository moderationLogRepository;
     private final Clock clock;
 
-    public LogService(MessageJobLogRepository repository, Clock clock) {
+    public LogService(MessageJobLogRepository repository,
+                      ModerationLogRepository moderationLogRepository,
+                      Clock clock) {
         this.repository = repository;
+        this.moderationLogRepository = moderationLogRepository;
         this.clock = clock;
     }
 
@@ -53,11 +61,25 @@ public class LogService {
             applyJobSnapshot(log, job);
             Instant claimedAt = clock.instant();
             log.setClaimedAt(claimedAt);
-            log.setInstanceName(instanceName);
+            if (instanceName != null && !instanceName.isBlank()) {
+                log.setInstanceName(instanceName);
+            }
             if (log.getScheduledAt() != null) {
                 log.setScheduleLagMs(claimedAt.toEpochMilli() - log.getScheduledAt().toEpochMilli());
             }
             log.setStatus(MessageJobLogStatus.CLAIMED);
+            repository.save(log);
+        });
+    }
+
+    /** Sets WhatsApp instance after claim without rewriting claimedAt/status. */
+    public void logJobInstance(String jobId, String instanceName) {
+        if (jobId == null || jobId.isBlank() || instanceName == null || instanceName.isBlank()) {
+            return;
+        }
+        safeRun("instance", jobId, () -> {
+            MessageJobLog log = findOrCreateByJobId(jobId);
+            log.setInstanceName(instanceName);
             repository.save(log);
         });
     }
@@ -93,6 +115,46 @@ public class LogService {
             log.setStatus(MessageJobLogStatus.ERROR);
             repository.save(log);
         });
+    }
+
+    public void logModeration(ModerationLogRequest request) {
+        if (request == null) {
+            return;
+        }
+        safeRun("moderation", request.evolutionMessageId(), () -> {
+            ModerationLog log = new ModerationLog();
+            log.setAt(clock.instant());
+            log.setCampaignId(request.campaignId());
+            log.setGroupJid(request.groupJid());
+            log.setParticipantJid(request.participantJid());
+            log.setDeleteJid(request.deleteJid());
+            log.setEvolutionMessageId(request.evolutionMessageId());
+            log.setReason(request.reason());
+            log.setGuardianInstance(request.guardianInstance());
+            log.setAdminInstance(request.adminInstance());
+            log.setMessageType(request.messageType());
+            log.setMessageDeleted(request.messageDeleted());
+            log.setParticipantRemoved(request.participantRemoved());
+            log.setRemovalSkipped(request.removalSkipped());
+            log.setHasLink(request.hasLink());
+            log.setTemplate(request.template());
+            log.setSpam(request.spam());
+            log.setGroupClosed(request.groupClosed());
+            log.setError(request.error());
+            log.setMessagePreview(trimPreview(request.messagePreview()));
+            moderationLogRepository.save(log);
+        });
+    }
+
+    private static String trimPreview(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        String normalized = text.strip();
+        if (normalized.length() <= MESSAGE_PREVIEW_LIMIT) {
+            return normalized;
+        }
+        return normalized.substring(0, MESSAGE_PREVIEW_LIMIT) + "...";
     }
 
     private void upsertPolled(ScheduleJob job) {

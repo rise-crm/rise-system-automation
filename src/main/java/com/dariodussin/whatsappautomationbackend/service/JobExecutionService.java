@@ -43,7 +43,7 @@ public class JobExecutionService {
         if (instanceName == null) {
             throw new Exception("Config Error: No WhatsApp instance for campaign " + task.campaignId());
         }
-        logService.ifAvailable(logs -> logs.logJobClaimed(task, instanceName));
+        logService.ifAvailable(logs -> logs.logJobInstance(task.id(), instanceName));
         handleTaskExecution(instanceName, task);
     }
 

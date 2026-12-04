@@ -53,7 +53,7 @@ class JobExecutionServiceTest {
 
         service.execute(job);
 
-        verify(logService).logJobClaimed(job, "inst-1");
+        verify(logService).logJobInstance("job-1", "inst-1");
         verify(evolutionApiService).sendTextMessage("inst-1", "g1", job.metadata());
         verify(logService).logGroupSent("job-1", "g1", "MSG-OK");
     }

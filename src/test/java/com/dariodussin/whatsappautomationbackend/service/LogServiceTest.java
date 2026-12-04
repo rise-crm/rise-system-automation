@@ -6,7 +6,9 @@ import com.dariodussin.whatsappautomationbackend.model.JobType;
 import com.dariodussin.whatsappautomationbackend.model.MessageJobLog;
 import com.dariodussin.whatsappautomationbackend.model.MessageJobLogStatus;
 import com.dariodussin.whatsappautomationbackend.model.ScheduleJob;
+import com.dariodussin.whatsappautomationbackend.model.ModerationLog;
 import com.dariodussin.whatsappautomationbackend.repository.MessageJobLogRepository;
+import com.dariodussin.whatsappautomationbackend.repository.ModerationLogRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -36,11 +38,14 @@ class LogServiceTest {
     @Mock
     private MessageJobLogRepository repository;
 
+    @Mock
+    private ModerationLogRepository moderationLogRepository;
+
     private LogService logService;
 
     @BeforeEach
     void setUp() {
-        logService = new LogService(repository, Clock.fixed(NOW, ZoneOffset.UTC));
+        logService = new LogService(repository, moderationLogRepository, Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     @Test
@@ -118,6 +123,41 @@ class LogServiceTest {
         when(repository.findByJobId("job-1")).thenThrow(new RuntimeException("mongo down"));
         logService.logJobCompleted("job-1");
         verify(repository, never()).save(any());
+    }
+
+    @Test
+    void moderationPersistsBanDetails() {
+        when(moderationLogRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        logService.logModeration(new ModerationLogRequest(
+                "camp-1",
+                "group@g.us",
+                "5511999@s.whatsapp.net",
+                "5511999@s.whatsapp.net",
+                "MSG-9",
+                "link",
+                "guardian",
+                "admin",
+                "conversation",
+                true,
+                true,
+                false,
+                true,
+                false,
+                false,
+                false,
+                null,
+                "veja https://evil.example"));
+
+        ArgumentCaptor<ModerationLog> captor = ArgumentCaptor.forClass(ModerationLog.class);
+        verify(moderationLogRepository).save(captor.capture());
+        ModerationLog saved = captor.getValue();
+        assertEquals(NOW, saved.getAt());
+        assertEquals("link", saved.getReason());
+        assertEquals("MSG-9", saved.getEvolutionMessageId());
+        assertTrue(saved.isMessageDeleted());
+        assertTrue(saved.isParticipantRemoved());
+        assertEquals("veja https://evil.example", saved.getMessagePreview());
     }
 
     private static ScheduleJob sampleJob(String id) {
