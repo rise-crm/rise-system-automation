@@ -13,8 +13,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 
 import com.dariodussin.whatsappautomationbackend.model.JobMetadata;
-import com.fasterxml.jackson.databind.JsonNode;
 import reactor.core.publisher.Mono;
+import tools.jackson.databind.JsonNode;
 
 import java.util.HashMap;
 import java.util.List;
@@ -205,7 +205,7 @@ public class EvolutionApiService {
         if (node == null || node.isMissingNode() || node.isNull()) {
             return null;
         }
-        String value = node.asText(null);
+        String value = node.asString();
         return value == null || value.isBlank() ? null : value;
     }
 
