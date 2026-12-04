@@ -63,10 +63,10 @@ spec:
           resources:
             requests:
               cpu: 100m
-              memory: 256Mi
+              memory: 512Mi
             limits:
               cpu: 500m
-              memory: 512Mi
+              memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -74,22 +74,21 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data/db
+          # tcpSocket avoids mongosh cold-start (often >1s, the default probe timeout).
           readinessProbe:
-            exec:
-              command:
-                - sh
-                - -c
-                - mongosh --quiet --eval "db.adminCommand('ping')"
-            initialDelaySeconds: 10
-            periodSeconds: 10
+            tcpSocket:
+              port: mongo
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
           livenessProbe:
-            exec:
-              command:
-                - sh
-                - -c
-                - mongosh --quiet --eval "db.adminCommand('ping')"
-            initialDelaySeconds: 30
+            tcpSocket:
+              port: mongo
+            initialDelaySeconds: 45
             periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
       volumes:
         - name: data
           persistentVolumeClaim:
