@@ -10,7 +10,7 @@ import com.dariodussin.whatsappautomationbackend.model.ModerationLog;
 import com.dariodussin.whatsappautomationbackend.model.ScheduleJob;
 import com.dariodussin.whatsappautomationbackend.repository.MessageJobLogRepository;
 import com.dariodussin.whatsappautomationbackend.repository.ModerationLogRepository;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -26,7 +26,7 @@ import java.util.List;
 import java.util.Set;
 
 @Service
-@ConditionalOnBean(MessageJobLogRepository.class)
+@ConditionalOnProperty(name = "app.logs.mongo.enabled", matchIfMissing = true)
 public class LogService {
 
     private static final int MESSAGE_PREVIEW_LIMIT = 200;
