@@ -2,10 +2,9 @@ package com.dariodussin.whatsappautomationbackend.controller;
 
 import com.dariodussin.whatsappautomationbackend.dto.MessageJobLogPageResponse;
 import com.dariodussin.whatsappautomationbackend.model.MessageJobLogStatus;
-import com.dariodussin.whatsappautomationbackend.repository.MessageJobLogRepository;
 import com.dariodussin.whatsappautomationbackend.service.LogService;
 import com.dariodussin.whatsappautomationbackend.service.MessageJobLogQuery;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
@@ -21,7 +20,7 @@ import java.util.Set;
 
 @RestController
 @RequestMapping("/admin/logs")
-@ConditionalOnBean(MessageJobLogRepository.class)
+@ConditionalOnProperty(name = "app.logs.mongo.enabled", matchIfMissing = true)
 public class LogQueryController {
 
     private static final int DEFAULT_SIZE = 20;
