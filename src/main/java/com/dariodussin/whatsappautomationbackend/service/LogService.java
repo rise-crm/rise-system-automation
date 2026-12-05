@@ -1,5 +1,6 @@
 package com.dariodussin.whatsappautomationbackend.service;
 
+import com.dariodussin.whatsappautomationbackend.dto.MessageJobLogPageResponse;
 import com.dariodussin.whatsappautomationbackend.model.GroupSendLog;
 import com.dariodussin.whatsappautomationbackend.model.GroupSendStatus;
 import com.dariodussin.whatsappautomationbackend.model.JobMetadata;
@@ -10,6 +11,10 @@ import com.dariodussin.whatsappautomationbackend.model.ScheduleJob;
 import com.dariodussin.whatsappautomationbackend.repository.MessageJobLogRepository;
 import com.dariodussin.whatsappautomationbackend.repository.ModerationLogRepository;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnBean;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
@@ -33,14 +38,63 @@ public class LogService {
 
     private final MessageJobLogRepository repository;
     private final ModerationLogRepository moderationLogRepository;
+    private final MongoTemplate mongoTemplate;
     private final Clock clock;
 
     public LogService(MessageJobLogRepository repository,
                       ModerationLogRepository moderationLogRepository,
+                      MongoTemplate mongoTemplate,
                       Clock clock) {
         this.repository = repository;
         this.moderationLogRepository = moderationLogRepository;
+        this.mongoTemplate = mongoTemplate;
         this.clock = clock;
+    }
+
+    public MessageJobLogPageResponse searchMessageJobs(MessageJobLogQuery filters, Pageable pageable) {
+        Query query = buildMessageJobQuery(filters);
+        long total = mongoTemplate.count(query, MessageJobLog.class);
+        query.with(pageable);
+        List<MessageJobLog> content = mongoTemplate.find(query, MessageJobLog.class);
+        int totalPages = pageable.getPageSize() == 0
+                ? 0
+                : (int) Math.ceil((double) total / pageable.getPageSize());
+        return new MessageJobLogPageResponse(
+                content,
+                pageable.getPageNumber(),
+                pageable.getPageSize(),
+                total,
+                totalPages);
+    }
+
+    static Query buildMessageJobQuery(MessageJobLogQuery filters) {
+        Query query = new Query();
+        if (filters == null) {
+            return query;
+        }
+        if (filters.campaignId() != null) {
+            query.addCriteria(Criteria.where("campaignId").is(filters.campaignId()));
+        }
+        if (filters.status() != null) {
+            query.addCriteria(Criteria.where("status").is(filters.status()));
+        }
+        if (filters.jobId() != null) {
+            query.addCriteria(Criteria.where("jobId").is(filters.jobId()));
+        }
+        if (filters.instanceName() != null) {
+            query.addCriteria(Criteria.where("instanceName").is(filters.instanceName()));
+        }
+        if (filters.scheduledFrom() != null || filters.scheduledTo() != null) {
+            Criteria range = Criteria.where("scheduledAt");
+            if (filters.scheduledFrom() != null) {
+                range = range.gte(filters.scheduledFrom());
+            }
+            if (filters.scheduledTo() != null) {
+                range = range.lte(filters.scheduledTo());
+            }
+            query.addCriteria(range);
+        }
+        return query;
     }
 
     public void logJobsPolled(List<ScheduleJob> jobs) {
