@@ -1,5 +1,6 @@
 package com.dariodussin.whatsappautomationbackend.service;
 
+import com.dariodussin.whatsappautomationbackend.dto.MessageJobLogPageResponse;
 import com.dariodussin.whatsappautomationbackend.model.GroupSendStatus;
 import com.dariodussin.whatsappautomationbackend.model.JobMetadata;
 import com.dariodussin.whatsappautomationbackend.model.JobType;
@@ -15,6 +16,10 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Query;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -26,6 +31,7 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -41,11 +47,15 @@ class LogServiceTest {
     @Mock
     private ModerationLogRepository moderationLogRepository;
 
+    @Mock
+    private MongoTemplate mongoTemplate;
+
     private LogService logService;
 
     @BeforeEach
     void setUp() {
-        logService = new LogService(repository, moderationLogRepository, Clock.fixed(NOW, ZoneOffset.UTC));
+        logService = new LogService(repository, moderationLogRepository, mongoTemplate,
+                Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     @Test
@@ -123,6 +133,43 @@ class LogServiceTest {
         when(repository.findByJobId("job-1")).thenThrow(new RuntimeException("mongo down"));
         logService.logJobCompleted("job-1");
         verify(repository, never()).save(any());
+    }
+
+    @Test
+    void searchMessageJobsAppliesFiltersAndPagination() {
+        MessageJobLog doc = new MessageJobLog();
+        doc.setJobId("job-1");
+        when(mongoTemplate.count(any(Query.class), eq(MessageJobLog.class))).thenReturn(21L);
+        when(mongoTemplate.find(any(Query.class), eq(MessageJobLog.class))).thenReturn(List.of(doc));
+
+        Instant from = Instant.parse("2026-04-01T00:00:00Z");
+        Instant to = Instant.parse("2026-04-30T23:59:59Z");
+        MessageJobLogQuery filters = new MessageJobLogQuery(
+                "camp-1", MessageJobLogStatus.COMPLETED, "job-1", "inst-a", from, to);
+        MessageJobLogPageResponse page = logService.searchMessageJobs(
+                filters, PageRequest.of(1, 10, Sort.by(Sort.Direction.DESC, "scheduledAt")));
+
+        assertEquals(1, page.content().size());
+        assertEquals("job-1", page.content().get(0).getJobId());
+        assertEquals(1, page.page());
+        assertEquals(10, page.size());
+        assertEquals(21L, page.totalElements());
+        assertEquals(3, page.totalPages());
+
+        ArgumentCaptor<Query> queryCaptor = ArgumentCaptor.forClass(Query.class);
+        verify(mongoTemplate).count(queryCaptor.capture(), eq(MessageJobLog.class));
+        String query = queryCaptor.getValue().toString();
+        assertTrue(query.contains("campaignId"));
+        assertTrue(query.contains("status"));
+        assertTrue(query.contains("jobId"));
+        assertTrue(query.contains("instanceName"));
+        assertTrue(query.contains("scheduledAt"));
+    }
+
+    @Test
+    void buildMessageJobQueryOmitsNullFilters() {
+        Query query = LogService.buildMessageJobQuery(new MessageJobLogQuery(null, null, null, null, null, null));
+        assertEquals("Query: {}, Fields: {}, Sort: {}", query.toString());
     }
 
     @Test
