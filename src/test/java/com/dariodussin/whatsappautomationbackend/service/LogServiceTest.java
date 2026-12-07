@@ -24,9 +24,11 @@ import org.springframework.data.mongodb.core.query.Query;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -54,8 +56,9 @@ class LogServiceTest {
 
     @BeforeEach
     void setUp() {
+        // Run log writes inline so unit tests stay deterministic.
         logService = new LogService(repository, moderationLogRepository, mongoTemplate,
-                Clock.fixed(NOW, ZoneOffset.UTC));
+                Clock.fixed(NOW, ZoneOffset.UTC), Runnable::run);
     }
 
     @Test
@@ -133,6 +136,41 @@ class LogServiceTest {
         when(repository.findByJobId("job-1")).thenThrow(new RuntimeException("mongo down"));
         logService.logJobCompleted("job-1");
         verify(repository, never()).save(any());
+    }
+
+    @Test
+    void timestampsUseEnqueueTimeNotPersistTime() {
+        AtomicReference<Instant> now = new AtomicReference<>(NOW);
+        AtomicReference<Runnable> queued = new AtomicReference<>();
+        Clock movingClock = new Clock() {
+            @Override
+            public ZoneId getZone() {
+                return ZoneOffset.UTC;
+            }
+
+            @Override
+            public Clock withZone(ZoneId zone) {
+                return this;
+            }
+
+            @Override
+            public Instant instant() {
+                return now.get();
+            }
+        };
+        LogService delayed = new LogService(repository, moderationLogRepository, mongoTemplate,
+                movingClock, queued::set);
+
+        when(repository.findByJobId("job-1")).thenReturn(Optional.empty());
+        when(repository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        delayed.logJobCompleted("job-1");
+        now.set(NOW.plusSeconds(30));
+        queued.get().run();
+
+        ArgumentCaptor<MessageJobLog> captor = ArgumentCaptor.forClass(MessageJobLog.class);
+        verify(repository).save(captor.capture());
+        assertEquals(NOW, captor.getValue().getCompletedAt());
     }
 
     @Test

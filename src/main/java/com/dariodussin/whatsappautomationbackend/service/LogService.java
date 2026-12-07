@@ -10,6 +10,7 @@ import com.dariodussin.whatsappautomationbackend.model.ModerationLog;
 import com.dariodussin.whatsappautomationbackend.model.ScheduleJob;
 import com.dariodussin.whatsappautomationbackend.repository.MessageJobLogRepository;
 import com.dariodussin.whatsappautomationbackend.repository.ModerationLogRepository;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -24,6 +25,8 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.function.Consumer;
 
 @Service
 @ConditionalOnProperty(name = "app.logs.mongo.enabled", matchIfMissing = true)
@@ -40,15 +43,18 @@ public class LogService {
     private final ModerationLogRepository moderationLogRepository;
     private final MongoTemplate mongoTemplate;
     private final Clock clock;
+    private final Executor logExecutor;
 
     public LogService(MessageJobLogRepository repository,
                       ModerationLogRepository moderationLogRepository,
                       MongoTemplate mongoTemplate,
-                      Clock clock) {
+                      Clock clock,
+                      @Qualifier("logExecutor") Executor logExecutor) {
         this.repository = repository;
         this.moderationLogRepository = moderationLogRepository;
         this.mongoTemplate = mongoTemplate;
         this.clock = clock;
+        this.logExecutor = logExecutor;
     }
 
     public MessageJobLogPageResponse searchMessageJobs(MessageJobLogQuery filters, Pageable pageable) {
@@ -102,7 +108,7 @@ public class LogService {
             return;
         }
         for (ScheduleJob job : jobs) {
-            safeRun("polled", job != null ? job.id() : null, () -> upsertPolled(job));
+            safeRun("polled", job != null ? job.id() : null, at -> upsertPolled(job, at));
         }
     }
 
@@ -110,16 +116,15 @@ public class LogService {
         if (job == null || job.id() == null || job.id().isBlank()) {
             return;
         }
-        safeRun("claimed", job.id(), () -> {
+        safeRun("claimed", job.id(), at -> {
             MessageJobLog log = findOrCreate(job);
             applyJobSnapshot(log, job);
-            Instant claimedAt = clock.instant();
-            log.setClaimedAt(claimedAt);
+            log.setClaimedAt(at);
             if (instanceName != null && !instanceName.isBlank()) {
                 log.setInstanceName(instanceName);
             }
             if (log.getScheduledAt() != null) {
-                log.setScheduleLagMs(claimedAt.toEpochMilli() - log.getScheduledAt().toEpochMilli());
+                log.setScheduleLagMs(at.toEpochMilli() - log.getScheduledAt().toEpochMilli());
             }
             log.setStatus(MessageJobLogStatus.CLAIMED);
             repository.save(log);
@@ -131,7 +136,7 @@ public class LogService {
         if (jobId == null || jobId.isBlank() || instanceName == null || instanceName.isBlank()) {
             return;
         }
-        safeRun("instance", jobId, () -> {
+        safeRun("instance", jobId, at -> {
             MessageJobLog log = findOrCreateByJobId(jobId);
             log.setInstanceName(instanceName);
             repository.save(log);
@@ -150,9 +155,9 @@ public class LogService {
         if (jobId == null || jobId.isBlank()) {
             return;
         }
-        safeRun("completed", jobId, () -> {
+        safeRun("completed", jobId, at -> {
             MessageJobLog log = findOrCreateByJobId(jobId);
-            log.setCompletedAt(clock.instant());
+            log.setCompletedAt(at);
             log.setStatus(MessageJobLogStatus.COMPLETED);
             repository.save(log);
         });
@@ -162,9 +167,9 @@ public class LogService {
         if (jobId == null || jobId.isBlank()) {
             return;
         }
-        safeRun("failed", jobId, () -> {
+        safeRun("failed", jobId, at -> {
             MessageJobLog log = findOrCreateByJobId(jobId);
-            log.setFailedAt(clock.instant());
+            log.setFailedAt(at);
             log.setErrorMessage(error);
             log.setStatus(MessageJobLogStatus.ERROR);
             repository.save(log);
@@ -175,9 +180,9 @@ public class LogService {
         if (request == null) {
             return;
         }
-        safeRun("moderation", request.evolutionMessageId(), () -> {
+        safeRun("moderation", request.evolutionMessageId(), at -> {
             ModerationLog log = new ModerationLog();
-            log.setAt(clock.instant());
+            log.setAt(at);
             log.setCampaignId(request.campaignId());
             log.setGroupJid(request.groupJid());
             log.setParticipantJid(request.participantJid());
@@ -211,13 +216,13 @@ public class LogService {
         return normalized.substring(0, MESSAGE_PREVIEW_LIMIT) + "...";
     }
 
-    private void upsertPolled(ScheduleJob job) {
+    private void upsertPolled(ScheduleJob job, Instant at) {
         if (job == null || job.id() == null || job.id().isBlank()) {
             return;
         }
         MessageJobLog log = findOrCreate(job);
         applyJobSnapshot(log, job);
-        log.setPolledAt(clock.instant());
+        log.setPolledAt(at);
         if (log.getStatus() == null || !ACTIVE_OR_TERMINAL.contains(log.getStatus())) {
             log.setStatus(MessageJobLogStatus.POLLED);
         }
@@ -228,7 +233,7 @@ public class LogService {
         if (jobId == null || jobId.isBlank() || groupId == null || groupId.isBlank()) {
             return;
         }
-        safeRun("group-" + status, jobId, () -> {
+        safeRun("group-" + status, jobId, at -> {
             MessageJobLog log = findOrCreateByJobId(jobId);
             if (log.getGroups() == null) {
                 log.setGroups(new ArrayList<>());
@@ -240,7 +245,7 @@ public class LogService {
                 log.getGroups().add(entry);
             }
             entry.setStatus(status);
-            entry.setAt(clock.instant());
+            entry.setAt(at);
             entry.setError(error);
             if (evolutionMessageId != null && !evolutionMessageId.isBlank()) {
                 entry.setEvolutionMessageId(evolutionMessageId);
@@ -310,11 +315,20 @@ public class LogService {
         return value.toInstant();
     }
 
-    private void safeRun(String action, String jobId, Runnable work) {
+    /** Captures event time at enqueue so async delay does not inflate audit timestamps. */
+    private void safeRun(String action, String jobId, Consumer<Instant> work) {
+        Instant at = clock.instant();
         try {
-            work.run();
+            logExecutor.execute(() -> {
+                try {
+                    work.accept(at);
+                } catch (RuntimeException e) {
+                    System.err.printf("[LOGS] Failed to persist %s | job=%s | error=%s: %s%n",
+                            action, jobId, e.getClass().getSimpleName(), e.getMessage());
+                }
+            });
         } catch (RuntimeException e) {
-            System.err.printf("[LOGS] Failed to persist %s | job=%s | error=%s: %s%n",
+            System.err.printf("[LOGS] Failed to queue %s | job=%s | error=%s: %s%n",
                     action, jobId, e.getClass().getSimpleName(), e.getMessage());
         }
     }
